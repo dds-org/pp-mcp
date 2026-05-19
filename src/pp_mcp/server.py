@@ -673,6 +673,316 @@ def get_price_history(security_uuid: str, since: str | None = None, limit: int =
     }
 
 
+@mcp.tool()
+def find_security(
+    query: str,
+    include_retired: bool = False,
+) -> dict[str, Any]:
+    """
+    Look up a security by name, ISIN, WKN, or ticker (fuzzy substring match).
+
+    Args:
+        query: Search term. Matches case-insensitively against name, ISIN,
+            WKN, or ticker. Examples: "BASF", "DE000BASF111", "BAS.DE",
+            "Xtrackers".
+        include_retired: Include securities marked as retired (typically
+            positions that were fully sold). Default False.
+
+    Returns one of:
+        - On a unique hit: the security details, ready to feed into
+          `get_price_history` or `get_transactions`.
+        - On multiple matches: an `ambiguous` response with the candidate
+          list so the caller can disambiguate.
+        - On no hit: `no_match` with a hint if widening the search to
+          retired securities would help.
+    """
+    pf = _portfolio()
+    hits = pf.find_securities(query, include_retired=include_retired)
+    if not hits:
+        wider = pf.find_securities(query, include_retired=True)
+        if wider:
+            return {
+                "no_match": f"{query!r} only matches retired securities.",
+                "retired_candidates": [
+                    {"name": s.name, "uuid": s.uuid, "isin": s.isin}
+                    for s in wider[:20]
+                ],
+                "hint": "Pass include_retired=True to include them.",
+            }
+        return {
+            "no_match": f"No security matches {query!r}.",
+        }
+    if len(hits) > 1:
+        return {
+            "ambiguous": f"{query!r} matches multiple securities — please refine.",
+            "candidates": [
+                {
+                    "name": s.name,
+                    "uuid": s.uuid,
+                    "isin": s.isin,
+                    "wkn": s.wkn,
+                    "ticker": s.ticker,
+                    "currency": s.currency,
+                    "is_retired": s.is_retired,
+                }
+                for s in hits[:20]
+            ],
+        }
+    s = hits[0]
+    return {
+        "uuid": s.uuid,
+        "name": s.name,
+        "isin": s.isin,
+        "wkn": s.wkn,
+        "ticker": s.ticker,
+        "currency": s.currency,
+        "is_retired": s.is_retired,
+        "latest_price": _money(s.latest_price),
+        "latest_price_date": _iso(s.latest_price_date),
+    }
+
+
+@mcp.tool()
+def get_cash_balance(
+    account: str | None = None,
+    as_of: str | None = None,
+    include_retired: bool = False,
+) -> dict[str, Any]:
+    """
+    Get the cash balance(s) of one or all accounts.
+
+    Args:
+        account: Fuzzy substring of an account name (e.g. "Marcel" or
+            "Karina Consors"). Omit to get balances for every active account.
+        as_of: ISO date (YYYY-MM-DD). Compute the balance as of the end of
+            that day. Default: today (i.e. the latest known state).
+        include_retired: Include retired accounts in the unfiltered listing
+            and in fuzzy matching. Default False.
+
+    Balance is the running sum of every account-transaction up to `as_of`,
+    using these signs:
+        - Inflows  (positive):  DEPOSIT, DIVIDENDS, INTEREST, SELL,
+                                TAX_REFUND, TRANSFER_IN
+        - Outflows (negative):  REMOVAL, BUY, FEES, TAXES, TRANSFER_OUT
+
+    A persistently negative balance usually means the account was added to
+    Portfolio Performance without an opening-balance entry; the response
+    flags this when present.
+    """
+    pf = _portfolio()
+    as_of_d = _parse_optional_date(as_of)
+
+    if account:
+        matches = pf.find_accounts_by_name(account, include_retired=include_retired)
+        if not matches:
+            wider = pf.find_accounts_by_name(account, include_retired=True)
+            if wider:
+                return {
+                    "no_match": f"{account!r} only matches retired accounts.",
+                    "retired_candidates": [{"name": a.name, "uuid": a.uuid} for a in wider],
+                    "hint": "Pass include_retired=True to include them.",
+                }
+            return {
+                "no_match": f"No account name contains {account!r}.",
+                "available_accounts": [a.name for a in pf.accounts(include_retired=False)],
+            }
+        if len(matches) > 1:
+            return {
+                "ambiguous": f"{account!r} matches multiple accounts — please pick one.",
+                "candidates": [
+                    {"name": a.name, "uuid": a.uuid, "is_retired": a.is_retired}
+                    for a in matches
+                ],
+            }
+        accs = matches
+    else:
+        accs = pf.accounts(include_retired=include_retired)
+
+    rows = []
+    suspicious_negatives: list[str] = []
+    for a in accs:
+        bal = pf.cash_balance(a.uuid, as_of=as_of_d)
+        rows.append({
+            "account": a.name,
+            "account_uuid": a.uuid,
+            "currency": a.currency,
+            "is_retired": a.is_retired,
+            "balance": _money(bal),
+        })
+        if bal < 0 and not a.is_retired:
+            suspicious_negatives.append(a.name)
+    rows.sort(key=lambda r: -(r["balance"] or 0))
+
+    out: dict[str, Any] = {
+        "as_of": _iso(as_of_d) if as_of_d else "today (latest)",
+        "include_retired": include_retired,
+        "accounts": rows,
+    }
+    if suspicious_negatives:
+        out["data_quality_note"] = (
+            "These accounts have a negative cash balance, which usually "
+            "means an opening balance is missing from your Portfolio "
+            "Performance file: " + ", ".join(suspicious_negatives) + ". "
+            "Consider adding an opening DEPOSIT in PP to correct this."
+        )
+    return out
+
+
+@mcp.tool()
+def get_year_summary(year: int) -> dict[str, Any]:
+    """
+    Tax-year-style summary of a single calendar year.
+
+    Aggregates every account-transaction in the given year and groups by
+    type, with counts and totals. Useful as a starting point for tax
+    declarations or yearly retrospectives.
+
+    Retired accounts are excluded (use the lower-level `get_transactions`
+    if you need the full historical view).
+    """
+    pf = _portfolio()
+    since = date(year, 1, 1)
+    until = date(year, 12, 31)
+    retired_acc_uuids = {a.uuid for a in pf.accounts(include_retired=True) if a.is_retired}
+
+    by_type: dict[str, dict[str, Any]] = {}
+    by_account: dict[str, dict[str, Any]] = {}
+    acc_by_uuid = {a.uuid: a.name for a in pf.accounts(include_retired=True)}
+
+    for tx in pf.account_transactions(since=since, until=until):
+        if tx.account_uuid in retired_acc_uuids:
+            continue
+        bucket = by_type.setdefault(tx.type, {
+            "type": tx.type,
+            "count": 0,
+            "totals_by_currency": {},
+        })
+        bucket["count"] += 1
+        prev = Decimal(str(bucket["totals_by_currency"].get(tx.currency, "0")))
+        bucket["totals_by_currency"][tx.currency] = prev + tx.amount
+
+        a_bucket = by_account.setdefault(tx.account_uuid, {
+            "account": acc_by_uuid.get(tx.account_uuid, "(unknown)"),
+            "account_uuid": tx.account_uuid,
+            "count": 0,
+            "totals_by_currency": {},
+        })
+        a_bucket["count"] += 1
+        prev = Decimal(str(a_bucket["totals_by_currency"].get(tx.currency, "0")))
+        a_bucket["totals_by_currency"][tx.currency] = prev + tx.amount
+
+    # Normalize Decimals -> floats
+    for b in list(by_type.values()) + list(by_account.values()):
+        b["totals_by_currency"] = {c: _money(v) for c, v in b["totals_by_currency"].items()}
+
+    return {
+        "year": year,
+        "by_type": sorted(by_type.values(), key=lambda b: -b["count"]),
+        "by_account": sorted(by_account.values(), key=lambda b: -b["count"]),
+    }
+
+
+@mcp.tool()
+def get_performance_summary(
+    include_retired: bool = False,
+) -> dict[str, Any]:
+    """
+    Whole-portfolio profit/loss snapshot.
+
+    Calculates:
+      - invested:        net external capital paid in
+                         (DEPOSITs − REMOVALs across all accounts)
+      - current_cash:    sum of cash balances across all accounts
+      - current_market:  sum of (shares × latest price) for every open
+                         position, in each security's own currency
+      - total_value:     current_cash + current_market (caveat: no FX)
+      - profit_loss:     total_value − invested
+      - return_pct:      profit_loss / invested (if invested > 0)
+
+    Args:
+        include_retired: If True, include retired accounts in invested and
+            cash totals (e.g. Flatex). Default False — most users want the
+            view that matches what they care about today.
+
+    CAVEATS — read these before interpreting the number:
+      * No FX conversion. If you hold USD or GBP positions, their value
+        is summed in their native currency. The base-currency total is
+        therefore a lower bound that ignores non-EUR holdings.
+      * Securities without a known latest price are excluded from
+        market value (listed under `unpriced_positions`).
+      * Dividends and interest count as profit, not as 'invested'.
+      * Negative cash balances may indicate a missing opening balance in
+        your PP file rather than real debt — see `get_cash_balance` for
+        diagnostics.
+    """
+    pf = _portfolio()
+    sec_by_uuid = {s.uuid: s for s in pf.securities()}
+
+    # 1) invested = sum(DEPOSITs) - sum(REMOVALs)
+    invested_by_currency: dict[str, Decimal] = {}
+    retired_acc_uuids = {a.uuid for a in pf.accounts(include_retired=True) if a.is_retired}
+    for tx in pf.account_transactions(types=("DEPOSIT", "REMOVAL")):
+        if not include_retired and tx.account_uuid in retired_acc_uuids:
+            continue
+        sign = Decimal("1") if tx.type == "DEPOSIT" else Decimal("-1")
+        invested_by_currency[tx.currency] = (
+            invested_by_currency.get(tx.currency, Decimal("0")) + sign * tx.amount
+        )
+
+    # 2) cash balances
+    cash_by_currency: dict[str, Decimal] = {}
+    for a in pf.accounts(include_retired=include_retired):
+        bal = pf.cash_balance(a.uuid)
+        cash_by_currency[a.currency] = cash_by_currency.get(a.currency, Decimal("0")) + bal
+
+    # 3) market value of open holdings
+    market_by_currency: dict[str, Decimal] = {}
+    unpriced: list[str] = []
+    holdings = pf.holdings()
+    for uuid, shares in holdings.items():
+        s = sec_by_uuid.get(uuid)
+        if not s or s.latest_price is None:
+            unpriced.append(s.name if s else uuid)
+            continue
+        market_by_currency[s.currency] = (
+            market_by_currency.get(s.currency, Decimal("0")) + shares * s.latest_price
+        )
+
+    # 4) totals
+    total_value_by_currency: dict[str, Decimal] = {}
+    for cur, amt in cash_by_currency.items():
+        total_value_by_currency[cur] = total_value_by_currency.get(cur, Decimal("0")) + amt
+    for cur, amt in market_by_currency.items():
+        total_value_by_currency[cur] = total_value_by_currency.get(cur, Decimal("0")) + amt
+
+    # 5) profit/loss (only meaningful in base currency since cross-currency mixing is unsafe)
+    base = pf.base_currency
+    invested_base = invested_by_currency.get(base, Decimal("0"))
+    total_value_base = total_value_by_currency.get(base, Decimal("0"))
+    profit_loss_base = total_value_base - invested_base
+    return_pct: float | None = None
+    if invested_base > 0:
+        return_pct = float((profit_loss_base / invested_base * 100).quantize(Decimal("0.01")))
+
+    return {
+        "base_currency": base,
+        "include_retired": include_retired,
+        "invested_by_currency": {c: _money(a) for c, a in invested_by_currency.items()},
+        "current_cash_by_currency": {c: _money(a) for c, a in cash_by_currency.items()},
+        "current_market_by_currency": {c: _money(a) for c, a in market_by_currency.items()},
+        "total_value_by_currency": {c: _money(a) for c, a in total_value_by_currency.items()},
+        "profit_loss_base_currency": _money(profit_loss_base),
+        "return_pct": return_pct,
+        "unpriced_positions": unpriced,
+        "caveats": (
+            "No FX conversion — non-base-currency holdings are summed in "
+            "their own currency. profit_loss_base_currency only reflects "
+            "the base-currency slice. Dividends and interest are part of "
+            "profit, not of 'invested'."
+        ),
+    }
+
+
 def main() -> None:
     mcp.run(transport="stdio")
 

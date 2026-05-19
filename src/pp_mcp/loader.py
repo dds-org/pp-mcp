@@ -69,6 +69,27 @@ def _parse_date(raw: str | None) -> date | None:
     return date.fromisoformat(raw[:10])
 
 
+def _resolve_ref(elem: "etree._Element") -> "etree._Element":
+    """
+    Follow XStream `reference` attributes until a concrete element is
+    reached. Module-level twin of PortfolioFile._resolve, for use from
+    static helper methods.
+    """
+    seen: set[int] = set()
+    cur = elem
+    while "reference" in cur.attrib:
+        key = id(cur)
+        if key in seen:
+            raise RuntimeError(f"Reference cycle on <{cur.tag}>")
+        seen.add(key)
+        ref = cur.attrib["reference"]
+        matches = cur.xpath(ref)
+        if not matches:
+            raise RuntimeError(f"Unresolvable reference {ref!r} on <{cur.tag}>")
+        cur = matches[0]
+    return cur
+
+
 # ---------- Dataclasses ----------
 @dataclass
 class Security:
@@ -400,14 +421,70 @@ class PortfolioFile:
 
     @staticmethod
     def _enclosing_canonical_account(elem: etree._Element) -> etree._Element | None:
-        """Walk up to the nearest non-reference account-shaped element."""
+        """
+        Find the canonical account that 'owns' this account-transaction.
+
+        Strategy:
+
+        1. If the transaction lives in an account's own <transactions> list
+           — i.e. its grandparent is a non-crossEntry <transactions> whose
+           parent is an account-shaped element — that account is the owner.
+
+        2. If the transaction lives inside a <crossEntry> (the typical
+           cash-side of a BUY/SELL), the owner is the reference-account of
+           the *partner* portfolio in the crossEntry. Concretely: walk up
+           to the crossEntry, find the sibling <portfolio> (or its
+           ancestor), and read its <referenceAccount>.
+
+        Returns None if neither strategy succeeds.
+        """
         ACCOUNT_TAGS = {"account", "referenceAccount", "accountTo", "accountFrom"}
+        PORTFOLIO_TAGS = {"portfolio", "portfolioFrom", "portfolioTo"}
+
+        # --- Strategy 1: direct <transactions>-list membership ---
         cur = elem.getparent()
-        while cur is not None:
-            if cur.tag in ACCOUNT_TAGS and "reference" not in cur.attrib:
-                return cur
+        while cur is not None and cur.tag != "transactions":
             cur = cur.getparent()
-        return None
+        if cur is not None:
+            owner = cur.getparent()
+            if owner is not None:
+                if "reference" in owner.attrib:
+                    try:
+                        owner = _resolve_ref(owner)
+                    except RuntimeError:
+                        owner = None
+                if owner is not None and owner.tag in ACCOUNT_TAGS:
+                    return owner
+
+        # --- Strategy 2: crossEntry-embedded → use portfolio's referenceAccount ---
+        cur = elem.getparent()
+        while cur is not None and cur.tag != "crossEntry":
+            cur = cur.getparent()
+        if cur is None:
+            return None
+        # crossEntry's children carry the partner objects. Find a portfolio.
+        portfolio_elem: etree._Element | None = None
+        for child in cur:
+            tag = child.tag
+            if tag in PORTFOLIO_TAGS:
+                portfolio_elem = child
+                break
+        if portfolio_elem is None:
+            return None
+        if "reference" in portfolio_elem.attrib:
+            try:
+                portfolio_elem = _resolve_ref(portfolio_elem)
+            except RuntimeError:
+                return None
+        ref_acc = portfolio_elem.find("referenceAccount")
+        if ref_acc is None:
+            return None
+        if "reference" in ref_acc.attrib:
+            try:
+                ref_acc = _resolve_ref(ref_acc)
+            except RuntimeError:
+                return None
+        return ref_acc if ref_acc.tag in ACCOUNT_TAGS else None
 
     # ---- Portfolio transactions ----
     def portfolio_transactions(
@@ -466,13 +543,45 @@ class PortfolioFile:
 
     @staticmethod
     def _enclosing_canonical_portfolio(elem: etree._Element) -> etree._Element | None:
-        """Walk up to the nearest non-reference portfolio-shaped element."""
+        """
+        Find the canonical portfolio that 'owns' this portfolio-transaction.
+
+        Uses the same dual strategy as _enclosing_canonical_account:
+        first try direct <transactions>-list membership, then fall back to
+        the crossEntry's partner portfolio if present.
+        """
         PORTFOLIO_TAGS = {"portfolio", "portfolioFrom", "portfolioTo"}
+
+        # Strategy 1: direct membership
         cur = elem.getparent()
-        while cur is not None:
-            if cur.tag in PORTFOLIO_TAGS and "reference" not in cur.attrib:
-                return cur
+        while cur is not None and cur.tag != "transactions":
             cur = cur.getparent()
+        if cur is not None:
+            owner = cur.getparent()
+            if owner is not None:
+                if "reference" in owner.attrib:
+                    try:
+                        owner = _resolve_ref(owner)
+                    except RuntimeError:
+                        owner = None
+                if owner is not None and owner.tag in PORTFOLIO_TAGS:
+                    return owner
+
+        # Strategy 2: crossEntry-embedded
+        cur = elem.getparent()
+        while cur is not None and cur.tag != "crossEntry":
+            cur = cur.getparent()
+        if cur is None:
+            return None
+        for child in cur:
+            tag = child.tag
+            if tag in PORTFOLIO_TAGS:
+                if "reference" in child.attrib:
+                    try:
+                        child = _resolve_ref(child)
+                    except RuntimeError:
+                        return None
+                return child
         return None
 
     @staticmethod
@@ -525,6 +634,23 @@ class PortfolioFile:
                 out.append(p)
         return out
 
+    def find_securities(self, query: str, *, include_retired: bool = False) -> list[Security]:
+        """
+        Case-insensitive substring match over a security's identifiers:
+        name, ISIN, WKN, or ticker. Use this so the user can say "BASF" or
+        "DE000BASF111" or "BAS.DE" and the LLM finds the right UUID without
+        scanning the full list.
+        """
+        if not query:
+            return []
+        q = query.casefold().strip()
+        out: list[Security] = []
+        for s in self.securities(include_retired=include_retired):
+            haystacks = (s.name, s.isin or "", s.wkn or "", s.ticker or "")
+            if any(q in h.casefold() for h in haystacks):
+                out.append(s)
+        return out
+
     def depots_sharing_account(self, account_uuid: str) -> list[Portfolio]:
         """Every depot whose referenceAccount points at the given account."""
         out: list[Portfolio] = []
@@ -532,6 +658,30 @@ class PortfolioFile:
             if p.reference_account_uuid == account_uuid:
                 out.append(p)
         return out
+
+    # ---- Cash balance ----
+    def cash_balance(self, account_uuid: str, *, as_of: date | None = None) -> Decimal:
+        """
+        Compute the cash balance of one account as of a given date
+        (inclusive). Sums every account-transaction up to that date with
+        the appropriate sign convention.
+
+        Sign convention (cash movement on the account):
+        - Inflows (positive):  DEPOSIT, DIVIDENDS, INTEREST, SELL,
+                               TAX_REFUND, TRANSFER_IN
+        - Outflows (negative): REMOVAL, BUY, FEES, TAXES, TRANSFER_OUT
+
+        Anything outside this set is ignored — it doesn't affect cash.
+        """
+        INFLOW = {"DEPOSIT", "DIVIDENDS", "INTEREST", "SELL", "TAX_REFUND", "TRANSFER_IN"}
+        OUTFLOW = {"REMOVAL", "BUY", "FEES", "TAXES", "TRANSFER_OUT"}
+        balance = Decimal("0")
+        for tx in self.account_transactions(account_uuid=account_uuid, until=as_of):
+            if tx.type in INFLOW:
+                balance += tx.amount
+            elif tx.type in OUTFLOW:
+                balance -= tx.amount
+        return balance
 
     # ---- Current holdings ----
     def holdings(self, *, portfolio_uuid: str | None = None) -> dict[str, Decimal]:

@@ -16,9 +16,13 @@ This is a **read-only** server. It never modifies your portfolio file.
 | Tool | What it does |
 | --- | --- |
 | `get_portfolio_summary` | High-level overview: counts, total market value, caveats |
+| `get_performance_summary` | Whole-portfolio P/L: invested vs. cash + market, return % |
+| `get_cash_balance` | Cash on one or all accounts; optionally as of a past date |
+| `get_year_summary` | Tax-year-style breakdown by transaction type and account |
 | `list_securities` | Every stock / ETF / fund with ISIN, WKN, ticker, latest price |
 | `list_accounts` | Cash accounts (Verrechnungskonten) |
 | `list_portfolios` | Securities depots |
+| `find_security` | Fuzzy lookup by name, ISIN, WKN, or ticker |
 | `get_holdings` | Current share counts and market values per security |
 | `get_transactions` | Buys, sells, dividends, deposits, etc. — filterable |
 | `get_dividends_summary` | Per-security dividend totals, optionally for one year |
@@ -129,11 +133,9 @@ buy" (portfolio side).
 ## Roadmap ideas
 
 - TWROR / IRR computation per security or per portfolio
-- Cash balance per account (sum of all account transactions)
 - FX conversion via the historical rates Portfolio Performance stores for
   cross-currency securities
-- A `find_security` fuzzy-search tool so the LLM doesn't have to scan the
-  whole list to resolve a name to a UUID
+- Per-security P/L (cost basis, unrealized vs. realized gain)
 
 ## About Portfolio Performance
 

@@ -142,6 +142,41 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(wider[0].name, "ETF Weltportfolio")
         self.assertTrue(wider[0].is_retired)
 
+    def test_every_account_transaction_has_an_attributable_account(self) -> None:
+        """
+        After the dual-strategy walker fix, no transaction should be orphaned —
+        either it lives directly under an account's <transactions> list, or
+        it's the cash leg of a crossEntry whose partner portfolio carries a
+        referenceAccount.
+        """
+        orphans = [t for t in self.pf.account_transactions() if not t.account_uuid]
+        self.assertEqual(orphans, [], f"{len(orphans)} account-transactions have no owning account")
+
+    def test_find_security_by_isin(self) -> None:
+        """find_securities should match ISIN as well as name and ticker."""
+        hits = self.pf.find_securities("DE000BASF111")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].name, "BASF SE")
+
+    def test_cash_balance_arithmetic(self) -> None:
+        """
+        Cash balance must equal sum(inflows) − sum(outflows) for every
+        account, with the documented sign conventions.
+        """
+        INFLOW = {"DEPOSIT", "DIVIDENDS", "INTEREST", "SELL", "TAX_REFUND", "TRANSFER_IN"}
+        OUTFLOW = {"REMOVAL", "BUY", "FEES", "TAXES", "TRANSFER_OUT"}
+        for a in self.pf.accounts():
+            inflow = Decimal("0")
+            outflow = Decimal("0")
+            for tx in self.pf.account_transactions(account_uuid=a.uuid):
+                if tx.type in INFLOW:
+                    inflow += tx.amount
+                elif tx.type in OUTFLOW:
+                    outflow += tx.amount
+            expected = inflow - outflow
+            actual = self.pf.cash_balance(a.uuid)
+            self.assertEqual(actual, expected, f"Cash balance mismatch on {a.name}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
