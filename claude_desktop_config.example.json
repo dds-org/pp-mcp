@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "portfolio-performance": {
+      "command": "/ABSOLUTE/PATH/TO/.venv/bin/python",
+      "args": ["-m", "pp_mcp.server"],
+      "env": {
+        "PP_FILE": "/ABSOLUTE/PATH/TO/your.portfolio.xml"
+      }
+    }
+  }
+}

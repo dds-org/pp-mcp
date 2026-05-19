@@ -1,0 +1,28 @@
+pp-mcp — Portfolio Performance MCP Server
+Copyright 2026 Daniels Digital Solutions UG
+
+This product includes software developed by Daniels Digital Solutions UG.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may
+not use this software except in compliance with the License. You may
+obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+
+Acknowledgements
+----------------
+
+This project reads files produced by Portfolio Performance
+(https://www.portfolio-performance.info), a free, open-source portfolio
+tracking application created by Andreas Buchen and contributors, licensed
+under the Eclipse Public License 1.0
+(https://github.com/portfolio-performance/portfolio).
+
+pp-mcp is an INDEPENDENT, third-party project. It does not contain or
+modify any source code from Portfolio Performance — it only interprets
+the XML data format that Portfolio Performance writes to disk. It is not
+endorsed by, affiliated with, or supported by Andreas Buchen or the
+Portfolio Performance project.
+
+"Portfolio Performance" is a trademark of its respective owner and is
+used here purely descriptively to indicate the data format this software
+operates on.

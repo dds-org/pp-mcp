@@ -1,0 +1,41 @@
+[project]
+name = "pp-mcp"
+version = "0.3.0"
+description = "MCP server for read-only access to Portfolio Performance XML files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "Daniels Digital Solutions UG" },
+]
+keywords = ["mcp", "portfolio-performance", "finance", "claude"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+    "mcp[cli]>=1.2.0",
+    "lxml>=5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/dds-org/pp-mcp"
+Source = "https://github.com/dds-org/pp-mcp"
+Issues = "https://github.com/dds-org/pp-mcp/issues"
+
+[project.scripts]
+pp-mcp-server = "pp_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pp_mcp"]
