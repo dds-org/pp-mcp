@@ -819,11 +819,12 @@ def get_cash_balance(
         "accounts": rows,
     }
     if suspicious_negatives:
-        out["data_quality_note"] = (
-            "These accounts have a negative cash balance, which usually "
-            "means an opening balance is missing from your Portfolio "
-            "Performance file: " + ", ".join(suspicious_negatives) + ". "
-            "Consider adding an opening DEPOSIT in PP to correct this."
+        out["negative_balance_note"] = (
+            "These accounts have a negative cash balance: "
+            + ", ".join(suspicious_negatives)
+            + ". Portfolio Performance shows the same numbers — if you "
+            "expect a positive balance, an opening DEPOSIT may be missing "
+            "in your PP file."
         )
     return out
 

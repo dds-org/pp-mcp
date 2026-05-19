@@ -177,6 +177,21 @@ class LoaderTests(unittest.TestCase):
             actual = self.pf.cash_balance(a.uuid)
             self.assertEqual(actual, expected, f"Cash balance mismatch on {a.name}")
 
+    def test_marcel_cash_balance_matches_pp(self) -> None:
+        """
+        Regression test pinning Marcel's Consors cash balance to the value
+        Portfolio Performance itself reports. This catches misattribution
+        of cross-entry cash legs: prior to using accounts' own <transactions>
+        lists as the source of truth, this came out as -1881.19 EUR.
+        """
+        marcel = [a for a in self.pf.accounts() if "Marcel Consors" in a.name]
+        self.assertEqual(len(marcel), 1)
+        self.assertEqual(
+            self.pf.cash_balance(marcel[0].uuid),
+            Decimal("2179.49"),
+            "Marcel cash balance must equal Portfolio Performance's value",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

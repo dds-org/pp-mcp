@@ -372,119 +372,58 @@ class PortfolioFile:
         until: date | None = None,
     ) -> Iterator[AccountTransaction]:
         """
-        Iterate over every account-transaction in the file.
+        Iterate every account-transaction, attributed to the account whose
+        own <transactions> list contains it.
 
-        Walks the entire document, not just <accounts>/<account>/<transactions>,
-        because XStream often emits canonical copies deep inside crossEntry
-        chains while leaving placeholder <reference> elements in the obvious
-        location. Transactions are deduplicated by uuid, and each transaction
-        is attributed to its nearest enclosing canonical <account> (i.e. the
-        account whose ledger it actually belongs to).
+        This is the single source of truth Portfolio Performance itself
+        uses: a transaction belongs to the account in whose ledger it sits,
+        regardless of whether the entry is a canonical XStream copy or a
+        `<reference>` placeholder pointing at the canonical copy somewhere
+        else in the document (typically inside a crossEntry chain). We do
+        not deduplicate across accounts because the same transaction never
+        actually appears in two account ledgers — each cash-side leg of a
+        cross-entry belongs to exactly one account.
+
+        We do deduplicate within one account's ledger as a safety net
+        against pathological files with the same uuid listed twice.
         """
-        seen: set[str] = set()
-        for tx in self._root.iter("account-transaction"):
-            canonical = self._resolve(tx) if "reference" in tx.attrib else tx
-            uuid = canonical.findtext("uuid")
-            if not uuid or uuid in seen:
+        for acc_uuid, acc in self._account_by_uuid.items():
+            if account_uuid and acc_uuid != account_uuid:
                 continue
-            seen.add(uuid)
-            ttype = canonical.findtext("type")
-            if types and ttype not in types:
+            acc_currency = acc.findtext("currencyCode") or self.base_currency
+            txs = acc.find("transactions")
+            if txs is None:
                 continue
-            d = _parse_date(canonical.findtext("date"))
-            if d is None:
-                continue
-            if since and d < since:
-                continue
-            if until and d > until:
-                continue
-            owning_account = self._enclosing_canonical_account(canonical)
-            owning_uuid = owning_account.findtext("uuid") if owning_account is not None else None
-            if account_uuid and owning_uuid != account_uuid:
-                continue
-            amount = _to_amount(canonical.findtext("amount")) or Decimal("0")
-            sec_elem = canonical.find("security")
-            acc_currency = (
-                owning_account.findtext("currencyCode") if owning_account is not None else None
-            ) or self.base_currency
-            yield AccountTransaction(
-                uuid=uuid,
-                date=d,
-                type=ttype or "",
-                amount=amount,
-                currency=canonical.findtext("currencyCode") or acc_currency,
-                account_uuid=owning_uuid or "",
-                security_uuid=self._resolved_uuid(sec_elem) if sec_elem is not None else None,
-                note=canonical.findtext("note") or None,
-                source=canonical.findtext("source") or None,
-            )
-
-    @staticmethod
-    def _enclosing_canonical_account(elem: etree._Element) -> etree._Element | None:
-        """
-        Find the canonical account that 'owns' this account-transaction.
-
-        Strategy:
-
-        1. If the transaction lives in an account's own <transactions> list
-           — i.e. its grandparent is a non-crossEntry <transactions> whose
-           parent is an account-shaped element — that account is the owner.
-
-        2. If the transaction lives inside a <crossEntry> (the typical
-           cash-side of a BUY/SELL), the owner is the reference-account of
-           the *partner* portfolio in the crossEntry. Concretely: walk up
-           to the crossEntry, find the sibling <portfolio> (or its
-           ancestor), and read its <referenceAccount>.
-
-        Returns None if neither strategy succeeds.
-        """
-        ACCOUNT_TAGS = {"account", "referenceAccount", "accountTo", "accountFrom"}
-        PORTFOLIO_TAGS = {"portfolio", "portfolioFrom", "portfolioTo"}
-
-        # --- Strategy 1: direct <transactions>-list membership ---
-        cur = elem.getparent()
-        while cur is not None and cur.tag != "transactions":
-            cur = cur.getparent()
-        if cur is not None:
-            owner = cur.getparent()
-            if owner is not None:
-                if "reference" in owner.attrib:
-                    try:
-                        owner = _resolve_ref(owner)
-                    except RuntimeError:
-                        owner = None
-                if owner is not None and owner.tag in ACCOUNT_TAGS:
-                    return owner
-
-        # --- Strategy 2: crossEntry-embedded → use portfolio's referenceAccount ---
-        cur = elem.getparent()
-        while cur is not None and cur.tag != "crossEntry":
-            cur = cur.getparent()
-        if cur is None:
-            return None
-        # crossEntry's children carry the partner objects. Find a portfolio.
-        portfolio_elem: etree._Element | None = None
-        for child in cur:
-            tag = child.tag
-            if tag in PORTFOLIO_TAGS:
-                portfolio_elem = child
-                break
-        if portfolio_elem is None:
-            return None
-        if "reference" in portfolio_elem.attrib:
-            try:
-                portfolio_elem = _resolve_ref(portfolio_elem)
-            except RuntimeError:
-                return None
-        ref_acc = portfolio_elem.find("referenceAccount")
-        if ref_acc is None:
-            return None
-        if "reference" in ref_acc.attrib:
-            try:
-                ref_acc = _resolve_ref(ref_acc)
-            except RuntimeError:
-                return None
-        return ref_acc if ref_acc.tag in ACCOUNT_TAGS else None
+            seen: set[str] = set()
+            for tx in txs:
+                canonical = self._resolve(tx) if "reference" in tx.attrib else tx
+                uuid = canonical.findtext("uuid")
+                if not uuid or uuid in seen:
+                    continue
+                seen.add(uuid)
+                ttype = canonical.findtext("type")
+                if types and ttype not in types:
+                    continue
+                d = _parse_date(canonical.findtext("date"))
+                if d is None:
+                    continue
+                if since and d < since:
+                    continue
+                if until and d > until:
+                    continue
+                amount = _to_amount(canonical.findtext("amount")) or Decimal("0")
+                sec_elem = canonical.find("security")
+                yield AccountTransaction(
+                    uuid=uuid,
+                    date=d,
+                    type=ttype or "",
+                    amount=amount,
+                    currency=canonical.findtext("currencyCode") or acc_currency,
+                    account_uuid=acc_uuid,
+                    security_uuid=self._resolved_uuid(sec_elem) if sec_elem is not None else None,
+                    note=canonical.findtext("note") or None,
+                    source=canonical.findtext("source") or None,
+                )
 
     # ---- Portfolio transactions ----
     def portfolio_transactions(
@@ -497,92 +436,54 @@ class PortfolioFile:
         until: date | None = None,
     ) -> Iterator[PortfolioTransaction]:
         """
-        Iterate every portfolio-transaction in the file (deduplicated by uuid),
-        attributed to its enclosing canonical <portfolio>.
+        Iterate every portfolio-transaction, attributed to the portfolio
+        whose own <transactions> list contains it. Same rule as for
+        account-transactions: PP files use direct membership as the
+        source of truth, regardless of whether the entry is a canonical
+        XStream object or a reference placeholder.
         """
-        seen: set[str] = set()
-        for tx in self._root.iter("portfolio-transaction"):
-            canonical = self._resolve(tx) if "reference" in tx.attrib else tx
-            uuid = canonical.findtext("uuid")
-            if not uuid or uuid in seen:
+        for pf_uuid, pf in self._portfolio_by_uuid.items():
+            if portfolio_uuid and pf_uuid != portfolio_uuid:
                 continue
-            seen.add(uuid)
-            ttype = canonical.findtext("type")
-            if types and ttype not in types:
+            txs = pf.find("transactions")
+            if txs is None:
                 continue
-            d = _parse_date(canonical.findtext("date"))
-            if d is None:
-                continue
-            if since and d < since:
-                continue
-            if until and d > until:
-                continue
-            sec_elem = canonical.find("security")
-            sec_uuid = self._resolved_uuid(sec_elem) if sec_elem is not None else None
-            if security_uuid and sec_uuid != security_uuid:
-                continue
-            owning_portfolio = self._enclosing_canonical_portfolio(canonical)
-            owning_uuid = owning_portfolio.findtext("uuid") if owning_portfolio is not None else None
-            if portfolio_uuid and owning_uuid != portfolio_uuid:
-                continue
-            fees, taxes = self._units_breakdown(canonical)
-            yield PortfolioTransaction(
-                uuid=uuid,
-                date=d,
-                type=ttype or "",
-                amount=_to_amount(canonical.findtext("amount")) or Decimal("0"),
-                currency=canonical.findtext("currencyCode") or self.base_currency,
-                shares=_to_shares(canonical.findtext("shares")) or Decimal("0"),
-                portfolio_uuid=owning_uuid or "",
-                security_uuid=sec_uuid or "",
-                fees=fees,
-                taxes=taxes,
-                note=canonical.findtext("note") or None,
-                source=canonical.findtext("source") or None,
-            )
-
-    @staticmethod
-    def _enclosing_canonical_portfolio(elem: etree._Element) -> etree._Element | None:
-        """
-        Find the canonical portfolio that 'owns' this portfolio-transaction.
-
-        Uses the same dual strategy as _enclosing_canonical_account:
-        first try direct <transactions>-list membership, then fall back to
-        the crossEntry's partner portfolio if present.
-        """
-        PORTFOLIO_TAGS = {"portfolio", "portfolioFrom", "portfolioTo"}
-
-        # Strategy 1: direct membership
-        cur = elem.getparent()
-        while cur is not None and cur.tag != "transactions":
-            cur = cur.getparent()
-        if cur is not None:
-            owner = cur.getparent()
-            if owner is not None:
-                if "reference" in owner.attrib:
-                    try:
-                        owner = _resolve_ref(owner)
-                    except RuntimeError:
-                        owner = None
-                if owner is not None and owner.tag in PORTFOLIO_TAGS:
-                    return owner
-
-        # Strategy 2: crossEntry-embedded
-        cur = elem.getparent()
-        while cur is not None and cur.tag != "crossEntry":
-            cur = cur.getparent()
-        if cur is None:
-            return None
-        for child in cur:
-            tag = child.tag
-            if tag in PORTFOLIO_TAGS:
-                if "reference" in child.attrib:
-                    try:
-                        child = _resolve_ref(child)
-                    except RuntimeError:
-                        return None
-                return child
-        return None
+            seen: set[str] = set()
+            for tx in txs:
+                canonical = self._resolve(tx) if "reference" in tx.attrib else tx
+                uuid = canonical.findtext("uuid")
+                if not uuid or uuid in seen:
+                    continue
+                seen.add(uuid)
+                ttype = canonical.findtext("type")
+                if types and ttype not in types:
+                    continue
+                d = _parse_date(canonical.findtext("date"))
+                if d is None:
+                    continue
+                if since and d < since:
+                    continue
+                if until and d > until:
+                    continue
+                sec_elem = canonical.find("security")
+                sec_uuid = self._resolved_uuid(sec_elem) if sec_elem is not None else None
+                if security_uuid and sec_uuid != security_uuid:
+                    continue
+                fees, taxes = self._units_breakdown(canonical)
+                yield PortfolioTransaction(
+                    uuid=uuid,
+                    date=d,
+                    type=ttype or "",
+                    amount=_to_amount(canonical.findtext("amount")) or Decimal("0"),
+                    currency=canonical.findtext("currencyCode") or self.base_currency,
+                    shares=_to_shares(canonical.findtext("shares")) or Decimal("0"),
+                    portfolio_uuid=pf_uuid,
+                    security_uuid=sec_uuid or "",
+                    fees=fees,
+                    taxes=taxes,
+                    note=canonical.findtext("note") or None,
+                    source=canonical.findtext("source") or None,
+                )
 
     @staticmethod
     def _units_breakdown(tx: etree._Element) -> tuple[Decimal, Decimal]:

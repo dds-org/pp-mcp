@@ -1,6 +1,6 @@
 [project]
 name = "pp-mcp"
-version = "0.4.0"
+version = "0.4.1"
 description = "MCP server for read-only access to Portfolio Performance XML files"
 readme = "README.md"
 requires-python = ">=3.10"
